@@ -85,7 +85,7 @@ The project opens as a SwiftPM package: `File → Open…` and select the
 swift run hotspotguard-selftest
 ```
 
-192 checks: `AppSettings` (including migration from the old format),
+The selftest covers `AppSettings` (including migration from the old format),
 `EventLog`, `KeychainHelper`, `CredentialsStore`, `TCPConnectivityProbe`, and
 `ConnectionManager` — successful reconnect, captive portal, a series of failures with one
 notification, missing password, start/stop, protection against parallel attempts,
@@ -148,7 +148,7 @@ lowercase).
 `dead-code.sh` looks for declarations not referenced by any path in the code, and
 fails with a non-zero status when found. The public API of `HotspotGuardCore`
 is intentionally not considered dead (see `.periphery.yml`): this is the library surface
-where the future CLI will live. It was this check that found and removed remnants
+which the CLI also uses. It was this check that found and removed remnants
 of refactorings — unused `LabeledField`, an extra `settings` field in
 `StatisticsSection`, and a setter not called by any test.
 
@@ -177,7 +177,8 @@ defaults write com.yaroslavkv.hotspotguard flags.captivePortalDetection -bool fa
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the same
 scripts on a macOS runner as locally: format check, SwiftLint, jscpd, test
-layout check, Periphery, and all 192 checks. Two parallel jobs
+layout check, Periphery, selftests, CLI integration tests, and strict concurrency
+checks for the core and CLI. Two parallel jobs
 (`quality` and `test`), each noticeably faster than ten minutes.
 
 The build is cached between runs (`actions/cache` on `.build`, incremental
@@ -187,7 +188,7 @@ the history of build times is visible directly on GitHub and degradation is noti
 ### Coverage
 
 `./scripts/coverage.sh` builds the selftest with LLVM instrumentation
-(`-profile-generate`, XCTest not required), runs all 192 checks, and measures
+(`-profile-generate`, XCTest not required), runs the selftests, and measures
 line coverage of `HotspotGuardCore` via `llvm-cov`. The gate is 60% (measured
 at 68.6% at the time of introduction; a margin left for headless CI, where Keychain suites
 are skipped). Drops below the threshold — CI fails.
@@ -202,13 +203,57 @@ and add the `FACTORY_API_KEY` secret
 
 A release is a single command: `./scripts/release.sh 1.1.0`. The script checks that
 the tree is clean and `main` is synced with origin, runs the full local
-gate (format, lint, copy-paste, layout, Periphery, build, 199 checks),
+gate (format, lint, copy-paste, layout, Periphery, build, selftests),
 bumps the version in `Resources/Info.plist`, commits, creates an annotated tag, and
 pushes. The tag triggers `.github/workflows/release.yml`: it verifies the tag version
 against Info.plist, builds `.app`, packs it into a zip, and creates a GitHub Release with
 auto-generated notes (commits and PRs since the previous tag). With
-the repository secret `DEVELOPER_ID`, the signature is real; without it — ad-hoc,
-just like the local build.
+the repository secret `DEVELOPER_ID`, the workflow attempts to use that signing
+identity, which must also be installed in the runner's keychain with its private
+key. An identity name alone is not a certificate. Without it the build is
+ad-hoc signed. The workflow does not currently import a certificate or notarize
+the app, so do not treat its artifact as notarized.
+
+### Developer ID and notarization
+
+For distribution outside the App Store, install a valid Developer ID Application
+certificate **and its private key** in a keychain accessible to `codesign`.
+Build with `DEVELOPER_ID` as shown above; the script enables the hardened runtime
+and timestamp for this signature. Verify the signature before submitting it:
+
+```bash
+codesign --verify --deep --strict --verbose=2 .build/HotspotGuard.app
+ditto -c -k --keepParent .build/HotspotGuard.app .build/HotspotGuard-notary.zip
+xcrun notarytool submit .build/HotspotGuard-notary.zip --keychain-profile "NOTARY_PROFILE" --wait
+xcrun stapler staple .build/HotspotGuard.app
+xcrun stapler validate .build/HotspotGuard.app
+ditto -c -k --keepParent .build/HotspotGuard.app .build/HotspotGuard-notarized.zip
+```
+
+Create the `notarytool` keychain profile separately using Apple's credentials;
+do not put credentials in the repository. Submit only signed builds and staple
+only after Apple accepts the submission. This process requires an Apple
+Developer account, a compatible Xcode toolchain, and access to Apple's service.
+It is a manual procedure, not part of `release.sh` or the GitHub workflow.
+
+### CLI
+
+`swift run HotspotGuardCLI status --json` performs a fresh, read-only
+connectivity check; it does not report the menu-bar process's internal state.
+`check` may also try to reconnect, `reconnect` requests a connection attempt,
+and `networks list` lists configured networks. With `--json`, results go to
+stdout and notifications to stderr. Status, check, and reconnect return 0 when
+online and 1 otherwise; invalid arguments return 2.
+
+### History semantics
+
+Uptime is the fraction of **observed time** online. Each observation applies
+until the next observation, a sleep or monitoring stop, or five minutes,
+whichever comes first. Captive-portal time and unobserved gaps are excluded.
+History is retained for up to 30 days, subject to a 150,000-sample cap; bursts
+can shorten the available period. The History view summarizes the past 24 hours
+and seven days. A persistence error is displayed without including network
+names; unreadable history files are preserved rather than overwritten.
 
 ### Pre-commit hooks
 
@@ -351,7 +396,7 @@ entitlements unavailable without a paid Developer account.
 
 ## Architecture
 
-Two targets, and the boundary between them is not cosmetic: the compiler physically won't
+The core, menu-bar app, and CLI are separate targets. Their boundary is not cosmetic: the compiler physically won't
 allow pulling AppKit into the core.
 
 ```
@@ -394,8 +439,8 @@ UI-specific — the CLI will need the same ones. As long as they lived inside
 `AppModel`, they weren't covered by tests, and that is exactly where the bug survived where editing
 the network name silently erased the typed password.
 
-The CLI frontend in the future is a third target linking only `HotspotGuardCore`;
-`ConnectionManager.tick()` is already public specifically for a one-shot check without a loop.
+The CLI links only `HotspotGuardCore`; `ConnectionManager.tick()` is public for
+a one-shot check without starting the monitoring loop.
 
 ### Backoff and reaction to network change
 

@@ -9,6 +9,94 @@ func runConnectionManagerTests() async throws {
     try await repeatedFailureNotifiesOnceSuite()
     try await misconfigurationSuite()
     try await startStopSuite()
+    try await stopDuringWorkSuite()
+}
+
+private actor WorkGate {
+    private var started = false
+    private var startWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+    private(set) var wasCancelled = false
+
+    func wait() async {
+        started = true
+        startWaiter?.resume()
+        startWaiter = nil
+        await withCheckedContinuation { releaseWaiter = $0 }
+        wasCancelled = Task.isCancelled
+    }
+
+    func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { startWaiter = $0 }
+    }
+
+    func release() {
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+}
+
+private actor BlockingProbe: ConnectivityProbe {
+    let gate: WorkGate
+    init(gate: WorkGate) { self.gate = gate }
+    func check(timeout: TimeInterval) async -> ConnectivityResult {
+        await gate.wait()
+        return .online()
+    }
+}
+
+private actor BlockingWiFi: WiFiController {
+    let gate: WorkGate
+    init(gate: WorkGate) { self.gate = gate }
+    func currentSSID() async -> String? { nil }
+    func isPoweredOn() async -> Bool { true }
+    func associate(ssid: String, password: String) async throws {
+        await gate.wait()
+    }
+}
+
+@MainActor
+private func stopDuringWorkSuite() async throws {
+    TestRunner.suite("ConnectionManager — stop during work")
+    do {
+        let gate = WorkGate()
+        let analytics = SpyAnalyticsRecorder()
+        let (manager, _, _) = makeManager(
+            probe: BlockingProbe(gate: gate), wifi: FakeWiFiController(),
+            notifier: FakeNotificationPresenter(), analytics: analytics, suite: "selftest.stop.probe")
+        manager.start()
+        await gate.waitUntilStarted()
+        manager.stop()
+        await gate.release()
+        while manager.isWorking { await Task.yield() }
+        let cancelled = await gate.wasCancelled
+        TestRunner.expect(cancelled, "stop cancels the active probe task")
+        TestRunner.expectEqual(manager.state, .idle, "late probe does not restore connected state")
+        TestRunner.expect(analytics.samples.isEmpty, "late probe does not record analytics")
+    }
+    do {
+        let gate = WorkGate()
+        let wifi = BlockingWiFi(gate: gate)
+        let settings = AppSettings(defaults: makeTestDefaults("selftest.stop.association"))
+        settings.networks = [HotspotNetwork(ssid: "MyHotspot")]
+        let analytics = SpyAnalyticsRecorder()
+        let probe = ScriptedProbe([false, true])
+        let manager = ConnectionManager(
+            settings: settings, log: EventLog(), probe: probe, wifi: wifi,
+            notifier: FakeNotificationPresenter(), pathObserver: nil, sleepObserver: nil,
+            postAssociationDelay: .zero, passwordProvider: { _ in "secret" }, analytics: analytics)
+        manager.start()
+        await gate.waitUntilStarted()
+        manager.stop()
+        await gate.release()
+        while manager.isWorking { await Task.yield() }
+        let cancelled = await gate.wasCancelled
+        TestRunner.expect(cancelled, "stop cancels the active association task")
+        TestRunner.expectEqual(manager.state, .idle, "late association does not change idle state")
+        TestRunner.expectEqual(probe.callCount, 1, "late association does not trigger a new probe")
+        TestRunner.expect(analytics.attempts.isEmpty, "late association does not record a reconnect")
+    }
 }
 
 @MainActor

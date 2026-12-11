@@ -90,7 +90,7 @@ public struct TCPConnectivityProbe: ConnectivityProbe {
     }
 
     public func check(timeout: TimeInterval = Defaults.probeTimeout) async -> ConnectivityResult {
-        guard !endpoints.isEmpty else { return .offline }
+        guard !Task.isCancelled, !endpoints.isEmpty else { return .offline }
 
         let connector = connector
         // Race the endpoints: the first success wins and cancels the rest, so
@@ -106,10 +106,12 @@ public struct TCPConnectivityProbe: ConnectivityProbe {
             return .offline
         }
 
+        guard !Task.isCancelled else { return .offline }
         var finalResult = tcp
         if finalResult.status == .offline {
             finalResult = await fallback(timeout)
         }
+        guard !Task.isCancelled else { return .offline }
         if finalResult.status == .captivePortal {
             return finalResult
         }

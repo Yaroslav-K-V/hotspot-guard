@@ -64,6 +64,11 @@ jobs:
           swift build
           echo "**swift build**: $(( $(date +%s) - start ))s" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Strict concurrency (core and CLI)
+        run: |
+          swift build --target HotspotGuardCore -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
+          swift build --target HotspotGuardCLI -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
+
       # 199 checks. Keychain suites skip gracefully when the runner's
       # keychain is unavailable, so no secrets or entitlements are needed.
       - name: Selftest
@@ -71,6 +76,9 @@ jobs:
           start=$(date +%s)
           swift run hotspotguard-selftest
           echo "**selftest**: $(( $(date +%s) - start ))s" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: CLI integration tests
+        run: python3 scripts/test-cli.py "$(swift build --show-bin-path)/HotspotGuardCLI"
 
       # Five more identical runs: any change in exit status or check count
       # means a test secretly depends on timing, network, or machine state.

@@ -9,19 +9,21 @@ public protocol UserNotificationCenterProtocol: Sendable {
 }
 
 /// A wrapper for the system UNUserNotificationCenter.
-public struct UserNotificationCenterWrapper: UserNotificationCenterProtocol {
-    private let center: UNUserNotificationCenter
-
-    public init(center: UNUserNotificationCenter = .current()) {
-        self.center = center
+public struct UserNotificationCenterWrapper: UserNotificationCenterProtocol, @unchecked Sendable {
+    // UNUserNotificationCenter is documented as safe for simultaneous use;
+    // the SDK does not yet declare it Sendable. Resolve the default lazily
+    // because .current() raises an exception in unbundled executables.
+    private let suppliedCenter: UNUserNotificationCenter?
+    public init(center: UNUserNotificationCenter? = nil) {
+        suppliedCenter = center
     }
 
     public func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
-        try await center.requestAuthorization(options: options)
+        try await (suppliedCenter ?? .current()).requestAuthorization(options: options)
     }
 
     public func add(_ request: UNNotificationRequest) async throws {
-        try await center.add(request)
+        try await (suppliedCenter ?? .current()).add(request)
     }
 }
 
@@ -35,7 +37,7 @@ public protocol NotificationPresenter: Sendable {
 }
 
 /// `UNUserNotificationCenter`-backed implementation.
-public final class UserNotificationPresenter: NotificationPresenter, @unchecked Sendable {
+public final class UserNotificationPresenter: NotificationPresenter {
     private let center: UserNotificationCenterProtocol
     private let checkIsAvailable: @Sendable () -> Bool
 

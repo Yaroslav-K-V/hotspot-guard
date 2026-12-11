@@ -130,29 +130,42 @@ public struct LatencySummary: Sendable, Equatable {
 
 /// Receives analytics observations. ``AnalyticsStore`` is the real one;
 /// tests substitute a spy.
+@MainActor
 public protocol AnalyticsRecorder {
     func record(sample: AnalyticSample)
     func record(attempt: NetworkAttempt)
+    func recordGap(at timestamp: Date)
 }
 
+extension AnalyticsRecorder {
+    public func recordGap(at timestamp: Date) {}
+}
 /// Persistent connection history: samples, attempts, and the queries that
 /// turn them into uptime, outage, latency and per-network statistics.
 ///
-/// Everything stays on this machine — a JSON snapshot next to the app's
-/// other data, loaded at launch and rewritten on every record. Ticks arrive
-/// no faster than every few seconds, so a small file write per record is
-/// cheaper than batching complexity.
+/// Everything stays on this machine. A compatible JSON snapshot is supplemented
+/// by a private append-only journal, periodically compacted into the snapshot.
 @MainActor
 @Observable
 public final class AnalyticsStore: AnalyticsRecorder {
     @ObservationIgnored private let fileURL: URL?
     @ObservationIgnored private var hasLoaded = false
+    @ObservationIgnored private var preserveExistingFile = false
+    @ObservationIgnored private var sequence = 0
+    @ObservationIgnored private var journalRecords = 0
+    @ObservationIgnored private var recordsSincePrune = 0
+    private static let compactEvery = 10_000
+    private static let pruneEvery = 512
+
+    /// A privacy-safe description of the most recent persistence failure.
+    public private(set) var persistenceError: String?
 
     /// All recorded samples, oldest first.
     ///
     /// Trimmed by ``Defaults`` caps.
     public private(set) var samples: [AnalyticSample] = []
     public private(set) var attempts: [NetworkAttempt] = []
+    @ObservationIgnored private var gaps: [Date] = []
 
     /// - Parameter directory: where `analytics.json` lives. `nil` resolves to
     ///   the app's Application Support directory; when that is unavailable
@@ -160,12 +173,17 @@ public final class AnalyticsStore: AnalyticsRecorder {
     public init(directory: URL? = nil) {
         let resolved = directory ?? Self.defaultDirectory()
         if let resolved {
-            try? FileManager.default.createDirectory(
-                at: resolved, withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700])
             self.fileURL = resolved.appendingPathComponent("analytics.json")
+            do {
+                try FileManager.default.createDirectory(
+                    at: resolved, withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700])
+            } catch {
+                self.persistenceError = "Could not create the analytics directory."
+            }
         } else {
             self.fileURL = nil
+            self.persistenceError = "Analytics storage is unavailable."
         }
         load()
     }
@@ -173,69 +191,128 @@ public final class AnalyticsStore: AnalyticsRecorder {
     // MARK: - Recording
 
     public func record(sample: AnalyticSample) {
+        guard sample.timestamp >= retentionCutoff else { return }
         samples.append(sample)
-        prune()
-        save()
+        recordChange(JournalEntry(sequence: 0, sample: sample))
     }
 
     public func record(attempt: NetworkAttempt) {
+        guard attempt.timestamp >= retentionCutoff else { return }
         attempts.append(attempt)
-        prune()
-        save()
+        recordChange(JournalEntry(sequence: 0, attempt: attempt))
+    }
+
+    /// Marks the beginning of an unobserved period (sleep or monitoring stop).
+    public func recordGap(at timestamp: Date) {
+        guard timestamp >= retentionCutoff else { return }
+        gaps.append(timestamp)
+        recordChange(JournalEntry(sequence: 0, gap: timestamp))
     }
 
     /// Drops everything ever recorded, in memory and on disk.
     public func reset() {
         samples.removeAll()
         attempts.removeAll()
+        gaps.removeAll()
         if let fileURL {
-            try? FileManager.default.removeItem(at: fileURL)
+            do {
+                for url in [fileURL, journalURL(for: fileURL)] {
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        try FileManager.default.removeItem(at: url)
+                    }
+                }
+                sequence = 0
+                journalRecords = 0
+                recordsSincePrune = 0
+                preserveExistingFile = false
+                persistenceError = nil
+            } catch {
+                preserveExistingFile = true
+                persistenceError = "Could not reset analytics history."
+            }
         }
     }
 
     // MARK: - Queries
 
-    /// Fraction of usable time in the window, or `nil` when the window holds
-    /// no decisive samples.
+    /// Time-weighted fraction of observed usable time, or `nil` without decisive observed duration.
+    ///
+    /// Each sample applies until the next sample,
+    /// a sleep/stop gap, or five minutes, whichever comes first. Unknown time
+    /// and time after a gap until the next sample are excluded.
     ///
     /// Captive-portal samples are excluded from both sides: the radio works
     /// and the user has a clear action, so a portal is neither uptime (traffic
     /// goes nowhere) nor outage (reconnecting would make it worse).
-    public func uptimeFraction(since: Date) -> Double? {
-        let window = samples.filter { $0.timestamp >= since }
-            .filter { $0.status != .captivePortal }
-        guard !window.isEmpty else { return nil }
-        return Double(window.count(where: \.isOnline)) / Double(window.count)
+    public func uptimeFraction(since: Date, now: Date = Date()) -> Double? {
+        guard since < now else { return nil }
+        let ordered = samples.filter { $0.timestamp <= now }.sorted { $0.timestamp < $1.timestamp }
+        let orderedGaps = gaps.sorted()
+        var online: TimeInterval = 0
+        var observed: TimeInterval = 0
+        var gapIndex = 0
+        for (index, sample) in ordered.enumerated() {
+            while gapIndex < orderedGaps.count && orderedGaps[gapIndex] < sample.timestamp {
+                gapIndex += 1
+            }
+            let next = index + 1 < ordered.count ? ordered[index + 1].timestamp : now
+            var end = min(next, now, sample.timestamp.addingTimeInterval(Defaults.analyticsMaximumSampleAge))
+            if gapIndex < orderedGaps.count {
+                end = min(end, orderedGaps[gapIndex])
+            }
+            let duration = max(0, end.timeIntervalSince(max(since, sample.timestamp)))
+            guard sample.status != .captivePortal else { continue }
+            observed += duration
+            if sample.isOnline { online += duration }
+        }
+        return observed > 0 ? online / observed : nil
     }
 
-    /// Maximal runs of `.offline` samples inside the window, oldest first.
+    /// Observed offline runs in the window, bounded by the same unknown gaps and sample-age limit as uptime.
     ///
-    /// A run reaching the newest sample is ongoing (`end == nil`).
-    public func outages(since: Date) -> [Outage] {
-        let window = samples.filter { $0.timestamp >= since }.sorted { $0.timestamp < $1.timestamp }
+    /// An active run has `end == nil`.
+    public func outages(since: Date, now: Date = Date()) -> [Outage] {
+        guard since < now else { return [] }
+        let window = samples.filter { $0.timestamp <= now }.sorted { $0.timestamp < $1.timestamp }
+        let orderedGaps = gaps.sorted()
         var outages: [Outage] = []
         var runStart: Date?
+        var runEnd: Date?
         var runCount = 0
+        var runOngoing = false
+        var gapIndex = 0
 
-        func closeRun(at end: Date?) {
-            if let start = runStart {
-                outages.append(Outage(start: start, end: end, sampleCount: runCount))
+        func closeRun() {
+            if let start = runStart, let end = runEnd {
+                outages.append(Outage(start: start, end: runOngoing ? nil : end, sampleCount: runCount))
                 runStart = nil
+                runEnd = nil
                 runCount = 0
+                runOngoing = false
             }
         }
 
-        for sample in window {
-            if sample.status == .offline {
-                if runStart == nil {
-                    runStart = sample.timestamp
-                }
-                runCount += 1
-            } else {
-                closeRun(at: sample.timestamp)
+        for (index, sample) in window.enumerated() {
+            while gapIndex < orderedGaps.count && orderedGaps[gapIndex] < sample.timestamp {
+                gapIndex += 1
             }
+            let next = index + 1 < window.count ? window[index + 1].timestamp : now
+            let expiry = sample.timestamp.addingTimeInterval(Defaults.analyticsMaximumSampleAge)
+            let gap = gapIndex < orderedGaps.count ? orderedGaps[gapIndex] : Date.distantFuture
+            let end = min(next, now, expiry, gap)
+            let start = max(since, sample.timestamp)
+            guard end > start else { continue }
+            guard sample.status == .offline else {
+                closeRun()
+                continue
+            }
+            if let previousEnd = runEnd, previousEnd < start { closeRun() }
+            if runStart == nil { runStart = start }
+            runEnd = end
+            runCount += 1
+            runOngoing = end == now && now < expiry && now < gap && index == window.count - 1
         }
-        closeRun(at: nil)
+        closeRun()
         return outages
     }
 
@@ -290,6 +367,15 @@ public final class AnalyticsStore: AnalyticsRecorder {
     private struct Snapshot: Codable {
         var samples: [AnalyticSample]
         var attempts: [NetworkAttempt]
+        var gaps: [Date]?
+        var sequence: Int?
+    }
+
+    private struct JournalEntry: Codable {
+        var sequence: Int
+        var sample: AnalyticSample?
+        var attempt: NetworkAttempt?
+        var gap: Date?
     }
 
     private static func defaultDirectory() -> URL? {
@@ -307,36 +393,147 @@ public final class AnalyticsStore: AnalyticsRecorder {
     private func load() {
         guard !hasLoaded else { return }
         hasLoaded = true
-        guard let fileURL,
-            let data = try? Data(contentsOf: fileURL),
-            let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data)
-        else { return }
-        samples = snapshot.samples
-        attempts = snapshot.attempts
-        prune()
+        guard let fileURL else { return }
+        do {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                let data = try Data(contentsOf: fileURL)
+                let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+                samples = snapshot.samples
+                attempts = snapshot.attempts
+                gaps = snapshot.gaps ?? []
+                sequence = snapshot.sequence ?? 0
+                guard sequence >= 0 else { throw PersistenceFailure.invalidJournal }
+            }
+            let journal = journalURL(for: fileURL)
+            if FileManager.default.fileExists(atPath: journal.path) {
+                let data = try Data(contentsOf: journal)
+                guard data.isEmpty || data.last == 10 else { throw PersistenceFailure.invalidJournal }
+                var previousJournalSequence: Int?
+                for line in data.split(separator: 10) {
+                    let entry = try JSONDecoder().decode(JournalEntry.self, from: Data(line))
+                    guard [entry.sample != nil, entry.attempt != nil, entry.gap != nil].filter({ $0 }).count == 1
+                    else { throw PersistenceFailure.invalidJournal }
+                    guard entry.sequence > 0 else { throw PersistenceFailure.invalidJournal }
+                    if let previousJournalSequence {
+                        guard previousJournalSequence < Int.max, entry.sequence == previousJournalSequence + 1
+                        else { throw PersistenceFailure.invalidJournal }
+                    }
+                    previousJournalSequence = entry.sequence
+                    journalRecords += 1
+                    guard entry.sequence > sequence else { continue }
+                    guard sequence < Int.max, entry.sequence == sequence + 1 else {
+                        throw PersistenceFailure.invalidJournal
+                    }
+                    if let sample = entry.sample { samples.append(sample) }
+                    if let attempt = entry.attempt { attempts.append(attempt) }
+                    if let gap = entry.gap { gaps.append(gap) }
+                    sequence = entry.sequence
+                    if samples.count > Defaults.analyticsSampleCap || attempts.count > Defaults.analyticsAttemptCap
+                        || gaps.count > Defaults.analyticsSampleCap
+                    {
+                        prune()
+                    }
+                }
+            }
+            prune()
+        } catch {
+            preserveExistingFile = true
+            persistenceError = "Could not load analytics history; the existing file was preserved."
+        }
     }
 
-    private func save() {
-        guard let fileURL,
-            let data = try? JSONEncoder().encode(
-                Snapshot(samples: samples, attempts: attempts))
-        else { return }
-        try? data.write(to: fileURL, options: .atomic)
-        // History is location history (SSIDs + timestamps): readable only by
-        // this user, even though it never holds passwords.
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    private enum PersistenceFailure: Error {
+        case invalidJournal
+        case cannotCreateJournal
+    }
+
+    private func journalURL(for fileURL: URL) -> URL {
+        fileURL.deletingPathExtension().appendingPathExtension("journal")
+    }
+
+    private var retentionCutoff: Date {
+        Date().addingTimeInterval(-Double(Defaults.analyticsRetentionDays * 86_400))
+    }
+
+    private func recordChange(_ entry: JournalEntry) {
+        recordsSincePrune += 1
+        if recordsSincePrune >= Self.pruneEvery || samples.count > Defaults.analyticsSampleCap
+            || attempts.count > Defaults.analyticsAttemptCap || gaps.count > Defaults.analyticsSampleCap
+        {
+            prune()
+            recordsSincePrune = 0
+        }
+        save(entry)
+    }
+
+    private func save(_ original: JournalEntry) {
+        guard let fileURL, !preserveExistingFile else { return }
+        do {
+            guard sequence < Int.max else { throw PersistenceFailure.invalidJournal }
+            if !FileManager.default.fileExists(atPath: fileURL.path) {
+                try writeSnapshot(to: fileURL, sequence: sequence + 1)
+                sequence += 1
+                persistenceError = nil
+                return
+            }
+            var entry = original
+            entry.sequence = sequence + 1
+            var data = try JSONEncoder().encode(entry)
+            data.append(10)
+            let journal = journalURL(for: fileURL)
+            if !FileManager.default.fileExists(atPath: journal.path) {
+                guard
+                    FileManager.default.createFile(
+                        atPath: journal.path, contents: nil, attributes: [.posixPermissions: 0o600])
+                else { throw PersistenceFailure.cannotCreateJournal }
+            }
+            let handle = try FileHandle(forWritingTo: journal)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            do {
+                try handle.write(contentsOf: data)
+            } catch {
+                // A short write may leave an incomplete line; never append to it.
+                preserveExistingFile = true
+                throw error
+            }
+            sequence = entry.sequence
+            journalRecords += 1
+            persistenceError = nil
+            if journalRecords >= Self.compactEvery {
+                try writeSnapshot(to: fileURL, sequence: sequence)
+                try Data().write(to: journal, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.path)
+                journalRecords = 0
+            }
+        } catch {
+            // A failed operation may have written some or all of its data. Do
+            // not append later records with an ambiguous or missing sequence.
+            preserveExistingFile = true
+            persistenceError = "Could not save analytics history."
+        }
+    }
+
+    private func writeSnapshot(to fileURL: URL, sequence: Int) throws {
+        let data = try JSONEncoder().encode(
+            Snapshot(samples: samples, attempts: attempts, gaps: gaps, sequence: sequence))
+        try data.write(to: fileURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
     }
 
     private func prune() {
-        let cutoff = Date().addingTimeInterval(-Double(Defaults.analyticsRetentionDays * 86_400))
+        let cutoff = retentionCutoff
         samples.removeAll { $0.timestamp < cutoff }
         attempts.removeAll { $0.timestamp < cutoff }
+        gaps.removeAll { $0 < cutoff }
         if samples.count > Defaults.analyticsSampleCap {
-            samples.removeFirst(samples.count - Defaults.analyticsSampleCap)
+            samples.removeFirst(min(samples.count, samples.count - Defaults.analyticsSampleCap + Self.pruneEvery))
         }
         if attempts.count > Defaults.analyticsAttemptCap {
-            attempts.removeFirst(attempts.count - Defaults.analyticsAttemptCap)
+            attempts.removeFirst(min(attempts.count, attempts.count - Defaults.analyticsAttemptCap + Self.pruneEvery))
+        }
+        if gaps.count > Defaults.analyticsSampleCap {
+            gaps.removeFirst(min(gaps.count, gaps.count - Defaults.analyticsSampleCap + Self.pruneEvery))
         }
     }
 

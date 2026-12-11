@@ -50,4 +50,11 @@ func runNotificationsTests() async throws {
         TestRunner.expectEqual(
             fakeCenter.addCallCount, 0, "posts nothing when notifications are unavailable")
     }
+
+    do {
+        let presenter = UserNotificationPresenter(isAvailable: { false })
+        await presenter.requestAuthorization()
+        await presenter.present(title: "Hello", body: "World")
+        TestRunner.expect(true, "the default center is not resolved when notifications are unavailable")
+    }
 }

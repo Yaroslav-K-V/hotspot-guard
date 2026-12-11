@@ -117,6 +117,8 @@ public final class ConnectionManager {
     @ObservationIgnored private let analytics: (any AnalyticsRecorder)?
 
     @ObservationIgnored private var loopTask: Task<Void, Never>?
+    @ObservationIgnored private var workTask: Task<Void, Never>?
+    @ObservationIgnored private var operationGeneration = 0
     /// Ensures the "could not reconnect" alert fires once per outage, not once
     /// per tick — otherwise a hotspot that is simply off would spam forever.
     @ObservationIgnored private var hasNotifiedForCurrentOutage = false
@@ -172,6 +174,9 @@ public final class ConnectionManager {
 
     public func stop() {
         guard loopTask != nil else { return }
+        operationGeneration += 1
+        analytics?.recordGap(at: Date())
+        workTask?.cancel()
         loopTask?.cancel()
         loopTask = nil
         pathObserver?.stop()
@@ -253,6 +258,9 @@ public final class ConnectionManager {
     public func handleSleep() {
         guard loopTask != nil, !isAsleep else { return }
         isAsleep = true
+        operationGeneration += 1
+        workTask?.cancel()
+        analytics?.recordGap(at: Date())
         log.append(.info, "Machine going to sleep — pausing checks")
     }
 
@@ -326,15 +334,26 @@ public final class ConnectionManager {
         guard !isAsleep else { return }
         isWorking = true
         defer { isWorking = false }
-
-        await performCheck()
+        let task = Task { await performCheck() }
+        workTask = task
+        defer { workTask = nil }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func performCheck() async {
+        guard !Task.isCancelled else { return }
+        let generation = operationGeneration
         lastCheck = Date()
-        currentSSID = await wifi.currentSSID()
+        let ssid = await wifi.currentSSID()
+        guard generation == operationGeneration, !Task.isCancelled else { return }
+        currentSSID = ssid
 
         let result = await probe.check(timeout: probeTimeout)
+        guard generation == operationGeneration, !Task.isCancelled else { return }
         recordLatency(result)
         analytics?.record(
             sample: AnalyticSample(
@@ -427,7 +446,14 @@ public final class ConnectionManager {
 
         log.append(.info, "Manual reconnect requested")
         state = .reconnecting
-        await attemptReconnect()
+        let task = Task { await attemptReconnect() }
+        workTask = task
+        defer { workTask = nil }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private enum ConnectionAttemptResult {
@@ -438,6 +464,7 @@ public final class ConnectionManager {
     }
 
     private func tryConnect(ssid: String, password: String, isMultiple: Bool) async -> ConnectionAttemptResult {
+        let generation = operationGeneration
         if isMultiple {
             log.append(.info, "Trying \(ssid)…")
         }
@@ -445,6 +472,7 @@ public final class ConnectionManager {
         do {
             try await wifi.associate(ssid: ssid, password: password)
         } catch {
+            guard generation == operationGeneration, !Task.isCancelled else { return .failed }
             if case WiFiError.networkNotFound(_, let visible) = error {
                 return .notFound(visibleNetworks: visible)
             } else {
@@ -456,10 +484,18 @@ public final class ConnectionManager {
         // Associated — but "joined a network" is not "has internet". Give
         // DHCP a moment, then confirm with a real probe before claiming a
         // fix.
-        try? await Task.sleep(for: postAssociationDelay)
-        currentSSID = await wifi.currentSSID()
+        guard generation == operationGeneration, !Task.isCancelled else { return .failed }
+        do {
+            try await Task.sleep(for: postAssociationDelay)
+        } catch {
+            return .failed
+        }
+        let current = await wifi.currentSSID()
+        guard generation == operationGeneration, !Task.isCancelled else { return .failed }
+        currentSSID = current
 
         let result = await probe.check(timeout: probeTimeout)
+        guard generation == operationGeneration, !Task.isCancelled else { return .failed }
         recordLatency(result)
 
         switch result.status {
@@ -490,6 +526,7 @@ public final class ConnectionManager {
     ///
     /// Callers must hold ``isWorking``.
     private func attemptReconnect() async {
+        let generation = operationGeneration
         defer { currentAttemptSSID = nil }
 
         let candidates = settings.networks.filter(\.isConfigured)
@@ -529,6 +566,7 @@ public final class ConnectionManager {
             attempted += 1
 
             let result = await tryConnect(ssid: ssid, password: password, isMultiple: isMultiple)
+            guard generation == operationGeneration, !Task.isCancelled else { return }
             switch result {
             case .success(let latency):
                 analytics?.record(

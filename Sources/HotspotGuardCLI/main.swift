@@ -3,19 +3,40 @@ import HotspotGuardCore
 
 @MainActor
 func main() async {
-    let args = CommandLine.arguments
-    let command = args.count > 1 ? args[1] : "help"
+    let args = Array(CommandLine.arguments.dropFirst())
+    let positional = args.filter { $0 != "--json" }
+    let valid =
+        positional == ["status"] || positional == ["check"] || positional == ["reconnect"]
+        || positional == ["networks"] || positional == ["networks", "list"] || positional == ["help"]
+        || positional.isEmpty
+    guard valid, args.filter({ $0 == "--json" }).count <= 1,
+        !(args.contains("--json") && (positional.isEmpty || positional == ["help"]))
+    else {
+        fputs("Invalid arguments. Run 'hotspotguard-cli help' for usage.\n", stderr)
+        exit(2)
+    }
+    let command = positional.first ?? "help"
     let isJSON = args.contains("--json")
 
-    let defaults = UserDefaults.standard
+    #if DEBUG
+        let testMode = ProcessInfo.processInfo.environment["HOTSPOTGUARD_CLI_TEST_MODE"]
+        let defaults = testMode == nil ? UserDefaults.standard : UserDefaults(suiteName: UUID().uuidString)!
+        let probe: any ConnectivityProbe =
+            testMode == nil ? TCPConnectivityProbe() : CLITestProbe(mode: testMode ?? "")
+        let wifi: any WiFiController = testMode == nil ? CoreWLANController() : CLITestWiFi()
+    #else
+        let defaults = UserDefaults.standard
+        let probe: any ConnectivityProbe = TCPConnectivityProbe()
+        let wifi: any WiFiController = CoreWLANController()
+    #endif
     let settings = AppSettings(defaults: defaults)
     let log = EventLog(capacity: Defaults.eventLogCapacity)
 
     let manager = ConnectionManager(
         settings: settings,
         log: log,
-        probe: TCPConnectivityProbe(),
-        wifi: CoreWLANController(),
+        probe: probe,
+        wifi: wifi,
         notifier: TerminalNotifier(),
         pathObserver: nil, // CLI doesn't need path observation for one-shot
         sleepObserver: nil,
@@ -33,14 +54,25 @@ func main() async {
 
     switch command {
     case "status":
-        await runStatus(manager: manager, isJSON: isJSON)
+        let ssid = await wifi.currentSSID()
+        let result = await probe.check(timeout: Defaults.probeTimeout)
+        let state: ConnectionManager.State
+        switch result.status {
+        case .online: state = .connected
+        case .offline: state = .disconnected
+        case .captivePortal: state = .captivePortal
+        }
+        printStatus(state: state, ssid: ssid, latency: result.latencyMilliseconds, isJSON: isJSON)
+        if result.status != .online { exit(1) }
     case "check":
         await manager.tick()
         await runStatus(manager: manager, isJSON: isJSON)
+        if manager.state != .connected { exit(1) }
     case "reconnect":
         await manager.reconnectNow()
         await runStatus(manager: manager, isJSON: isJSON)
-    case "networks", "networks list":
+        if manager.state != .connected { exit(1) }
+    case "networks":
         runNetworksList(settings: settings, isJSON: isJSON)
     default:
         printUsage()
@@ -49,7 +81,12 @@ func main() async {
 
 @MainActor
 func runStatus(manager: ConnectionManager, isJSON: Bool) async {
-    let state = manager.state
+    printStatus(
+        state: manager.state, ssid: manager.currentSSID,
+        latency: manager.lastLatencyMilliseconds, isJSON: isJSON)
+}
+
+func printStatus(state: ConnectionManager.State, ssid: String?, latency: Int?, isJSON: Bool) {
     let stateString: String
     switch state {
     case .idle: stateString = "idle"
@@ -62,8 +99,8 @@ func runStatus(manager: ConnectionManager, isJSON: Bool) async {
     if isJSON {
         let statusDict: [String: Any] = [
             "state": stateString,
-            "currentSSID": manager.currentSSID ?? NSNull(),
-            "lastLatency": manager.lastLatencyMilliseconds ?? NSNull(),
+            "currentSSID": ssid ?? NSNull(),
+            "lastLatency": latency ?? NSNull(),
         ]
         if let data = try? JSONSerialization.data(withJSONObject: statusDict, options: .prettyPrinted),
             let string = String(data: data, encoding: .utf8)
@@ -72,12 +109,12 @@ func runStatus(manager: ConnectionManager, isJSON: Bool) async {
         }
     } else {
         print("State: \(stateString)")
-        if let ssid = manager.currentSSID {
+        if let ssid {
             print("Current SSID: \(ssid)")
         } else {
             print("Current SSID: None")
         }
-        if let latency = manager.lastLatencyMilliseconds {
+        if let latency {
             print("Latency: \(latency)ms")
         }
     }
@@ -110,7 +147,7 @@ func printUsage() {
         Usage: hotspotguard-cli <command> [--json]
 
         Commands:
-          status          Shows the current state of the connection
+          status          Checks connectivity without reconnecting
           check           Forces a single tick/check of the connection
           reconnect       Forces a reconnect attempt
           networks list   Lists the currently configured network SSIDs
@@ -120,9 +157,27 @@ func printUsage() {
 struct TerminalNotifier: NotificationPresenter {
     func requestAuthorization() async {}
     func present(title: String, body: String) async {
-        print("\n[NOTIFICATION] \(title)")
-        print("\(body)\n")
+        fputs("[NOTIFICATION] \(title)\n\(body)\n", stderr)
     }
 }
+
+#if DEBUG
+    private struct CLITestProbe: ConnectivityProbe {
+        let mode: String
+        func check(timeout: TimeInterval) async -> ConnectivityResult {
+            if mode == "portal" {
+                return ConnectivityResult(status: .captivePortal, latency: .milliseconds(5), respondingHost: nil)
+            }
+            return mode == "online"
+                ? ConnectivityResult(status: .online, latency: .milliseconds(5), respondingHost: nil) : .offline
+        }
+    }
+
+    private struct CLITestWiFi: WiFiController {
+        func currentSSID() async -> String? { nil }
+        func isPoweredOn() async -> Bool { true }
+        func associate(ssid: String, password: String) async throws { throw CancellationError() }
+    }
+#endif
 
 await main()

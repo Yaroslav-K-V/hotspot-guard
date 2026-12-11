@@ -21,5 +21,7 @@ fi
 
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Periphery expects SwiftPM's native index-store layout. Newer Xcode
+# toolchains default to a different build system and place the index elsewhere.
 # --strict: findings exit non-zero, so the script can gate CI.
-periphery scan --strict "$@"
+periphery scan --strict "$@" -- --build-system native

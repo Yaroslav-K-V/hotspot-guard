@@ -16,6 +16,17 @@ public protocol NetworkPathObserver: AnyObject, Sendable {
 
 /// `NWPathMonitor`-backed implementation.
 public final class SystemNetworkPathObserver: NetworkPathObserver, @unchecked Sendable {
+    private final class LastPath: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Bool?
+        func changed(to newValue: Bool) -> Bool {
+            lock.withLock {
+                guard value != newValue else { return false }
+                value = newValue
+                return true
+            }
+        }
+    }
     // NWPathMonitor is not Sendable and must not be restarted after cancel, so
     // a fresh monitor is created per start() and all access is serialised on
     // `queue` — which is what makes the @unchecked conformance sound.
@@ -31,14 +42,13 @@ public final class SystemNetworkPathObserver: NetworkPathObserver, @unchecked Se
             let monitor = NWPathMonitor()
             self.monitor = monitor
 
-            var lastSatisfied: Bool?
+            let lastSatisfied = LastPath()
             monitor.pathUpdateHandler = { path in
                 let isSatisfied = (path.status == .satisfied)
                 // NWPathMonitor fires on any path attribute change (interface
                 // ordering, DNS, constrained-ness). Only forward transitions of
                 // the thing we actually care about.
-                guard lastSatisfied != isSatisfied else { return }
-                lastSatisfied = isSatisfied
+                guard lastSatisfied.changed(to: isSatisfied) else { return }
                 onChange(isSatisfied)
             }
             monitor.start(queue: queue)

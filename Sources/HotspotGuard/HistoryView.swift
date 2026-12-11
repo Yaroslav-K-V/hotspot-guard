@@ -68,6 +68,11 @@ private struct AnalyticsSection: View {
                     .disabled(analytics.samples.isEmpty)
             }
 
+            if let error = analytics.persistenceError {
+                Text(error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+            }
             if analytics.samples.isEmpty {
                 Text("No analytics yet — samples accumulate while monitoring runs.")
                     .font(.system(size: 11))
@@ -131,7 +136,12 @@ private struct AnalyticsGrid: View {
 
         Grid(alignment: .leading, verticalSpacing: 4) {
             GridRow {
-                Text("Uptime (24h)").foregroundStyle(.secondary)
+                Text("Uptime (24h, observed)")
+                    .foregroundStyle(.secondary)
+                    .help(
+                        "Time-weighted; sleep, stopped monitoring, portals and time beyond "
+                            + "5 minutes after a check are excluded."
+                    )
                 Text(analytics.uptimeFraction(since: dayAgo).map(formatPercent) ?? "—")
                     .monospacedDigit()
             }

@@ -32,7 +32,8 @@ public enum KeychainHelper {
     /// Engaged by `HOTSPOTGUARD_DEV_MOCK_KEYCHAIN=1` in debug builds only —
     /// `isMockEnabled` is hardcoded off in release, so no environment
     /// variable can silently detach the shipped app from the real Keychain.
-    private static var mockStore: [String: [String: String]] = [:]
+    /// Every access is protected by `mockLock`.
+    nonisolated(unsafe) private static var mockStore: [String: [String: String]] = [:]
     private static let mockLock = NSLock()
 
     private static var isMockEnabled: Bool {

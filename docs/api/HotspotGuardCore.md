@@ -23,7 +23,7 @@ screenshot.
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -45,6 +45,13 @@ _initializer_
 ```swift
 init(from decoder: any Decoder) throws
 ```
+
+Creates a new instance by decoding from the given decoder.
+
+This initializer throws an error if reading from the decoder fails, or
+if the data read is corrupted or otherwise invalid.
+
+- Parameter decoder: The decoder to read data from.
 
 ### `init(timestamp:status:latencyMilliseconds:ssid:)`
 
@@ -152,7 +159,7 @@ encoder over these types effectively never does.
 _protocol_
 
 ```swift
-protocol AnalyticsRecorder
+@MainActor protocol AnalyticsRecorder
 ```
 
 Receives analytics observations. ``AnalyticsStore`` is the real one;
@@ -170,10 +177,8 @@ _class_
 Persistent connection history: samples, attempts, and the queries that
 turn them into uptime, outage, latency and per-network statistics.
 
-Everything stays on this machine — a JSON snapshot next to the app's
-other data, loaded at launch and rewritten on every record. Ticks arrive
-no faster than every few seconds, so a small file write per record is
-cheaper than batching complexity.
+Everything stays on this machine. A compatible JSON snapshot is supplemented
+by a private append-only journal, periodically compacted into the snapshot.
 
 **Members:**
 
@@ -200,17 +205,17 @@ _method_
 Latency distribution over online samples in the window, or `nil` when
 none of them carried a latency.
 
-### `outages(since:)`
+### `outages(since:now:)`
 
 _method_
 
 ```swift
-@MainActor func outages(since: Date) -> [Outage]
+@MainActor func outages(since: Date, now: Date = Date()) -> [Outage]
 ```
 
-Maximal runs of `.offline` samples inside the window, oldest first.
+Observed offline runs in the window, bounded by the same unknown gaps and sample-age limit as uptime.
 
-A run reaching the newest sample is ongoing (`end == nil`).
+An active run has `end == nil`.
 
 ### `perNetwork(since:)`
 
@@ -238,6 +243,16 @@ _method_
 @MainActor func record(sample: AnalyticSample)
 ```
 
+### `recordGap(at:)`
+
+_method_
+
+```swift
+@MainActor func recordGap(at timestamp: Date)
+```
+
+Marks the beginning of an unobserved period (sleep or monitoring stop).
+
 ### `reset()`
 
 _method_
@@ -248,16 +263,19 @@ _method_
 
 Drops everything ever recorded, in memory and on disk.
 
-### `uptimeFraction(since:)`
+### `uptimeFraction(since:now:)`
 
 _method_
 
 ```swift
-@MainActor func uptimeFraction(since: Date) -> Double?
+@MainActor func uptimeFraction(since: Date, now: Date = Date()) -> Double?
 ```
 
-Fraction of usable time in the window, or `nil` when the window holds
-no decisive samples.
+Time-weighted fraction of observed usable time, or `nil` without decisive observed duration.
+
+Each sample applies until the next sample,
+a sleep/stop gap, or five minutes, whichever comes first. Unknown time
+and time after a gap until the next sample are excluded.
 
 Captive-portal samples are excluded from both sides: the radio works
 and the user has a clear action, so a portal is neither uptime (traffic
@@ -270,6 +288,16 @@ _property_
 ```swift
 @MainActor var attempts: [NetworkAttempt] { get set }
 ```
+
+### `persistenceError`
+
+_property_
+
+```swift
+@MainActor var persistenceError: String? { get set }
+```
+
+A privacy-safe description of the most recent persistence failure.
 
 ### `samples`
 
@@ -444,7 +472,7 @@ enum State
 _initializer_
 
 ```swift
-@MainActor init(settings: AppSettings, log: EventLog, probe: ConnectivityProbe = TCPConnectivityProbe(), wifi: WiFiController = CoreWLANController(), notifier: NotificationPresenter = UserNotificationPresenter(), pathObserver: NetworkPathObserver? = SystemNetworkPathObserver(), sleepObserver: SleepWakeObserver? = nil, probeTimeout: TimeInterval = Defaults.probeTimeout, postAssociationDelay: Duration = Defaults.postAssociationDelay, passwordProvider: @escaping @MainActor (String) -> String?, analytics: (any AnalyticsRecorder)? = nil)
+@MainActor init(settings: AppSettings, log: EventLog, probe: any ConnectivityProbe = TCPConnectivityProbe(), wifi: any WiFiController = CoreWLANController(), notifier: any NotificationPresenter = UserNotificationPresenter(), pathObserver: (any NetworkPathObserver)? = SystemNetworkPathObserver(), sleepObserver: (any SleepWakeObserver)? = nil, probeTimeout: TimeInterval = Defaults.probeTimeout, postAssociationDelay: Duration = Defaults.postAssociationDelay, passwordProvider: @escaping @MainActor (String) -> String?, analytics: (any AnalyticsRecorder)? = nil)
 ```
 
 ### `handlePathChange(isSatisfied:)`
@@ -713,7 +741,7 @@ Successful reconnects since launch.
 _property_
 
 ```swift
-@MainActor var state: State { get set }
+@MainActor var state: ConnectionManager.State { get set }
 ```
 
 ### `summarise(candidates:attempted:missingPassword:notOnAir:)`
@@ -776,7 +804,7 @@ enum Status
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -796,7 +824,7 @@ for any type that conforms to `Equatable`.
 _initializer_
 
 ```swift
-init(status: Status, latency: Duration? = nil, respondingHost: String? = nil)
+init(status: ConnectivityResult.Status, latency: Duration? = nil, respondingHost: String? = nil)
 ```
 
 ### `isReachable`
@@ -851,7 +879,7 @@ Which endpoint answered, for diagnostics.
 _property_
 
 ```swift
-let status: Status
+let status: ConnectivityResult.Status
 ```
 
 ### `offline`
@@ -900,6 +928,8 @@ _method_
 func associate(ssid: String, password: String) async throws
 ```
 
+Scans for `ssid` and joins it. Throws ``WiFiError`` on failure.
+
 ### `currentSSID()`
 
 _method_
@@ -908,6 +938,11 @@ _method_
 func currentSSID() async -> String?
 ```
 
+SSID of the currently joined network, or `nil` if not associated.
+
+Returns `nil` without Location authorization even when Wi-Fi is
+connected — see ``LocationAuthorization``.
+
 ### `isPoweredOn()`
 
 _method_
@@ -915,6 +950,8 @@ _method_
 ```swift
 func isPoweredOn() async -> Bool
 ```
+
+Whether the Wi-Fi radio is powered on.
 
 ### `normalize(_:)`
 
@@ -952,7 +989,7 @@ the typed password" bug survived.
 _initializer_
 
 ```swift
-@MainActor init(storage: PasswordStorage = KeychainPasswordStorage())
+@MainActor init(storage: any PasswordStorage = KeychainPasswordStorage())
 ```
 
 ### `beginEditing(_:)`
@@ -1131,6 +1168,19 @@ static let analyticsAttemptCap: Int
 
 How many reconnect attempts the analytics store keeps.
 
+### `analyticsMaximumSampleAge`
+
+_type.property_
+
+```swift
+static let analyticsMaximumSampleAge: TimeInterval
+```
+
+Time after a sample for which its state may be inferred.
+
+Longer gaps
+(crashes, disabled monitoring, or missing sleep events) are unknown.
+
 ### `analyticsRetentionDays`
 
 _type.property_
@@ -1151,9 +1201,8 @@ static let analyticsSampleCap: Int
 
 How many samples the analytics store keeps.
 
-At a 10s check interval
-this is roughly two weeks of history; older entries are pruned first
-by age (see below), so the cap only binds for sub-minute intervals.
+More than eight days at the minimum five-second interval.
+Bursts of route-triggered checks may reach this cap sooner.
 
 ### `checkInterval`
 
@@ -1397,7 +1446,7 @@ The session-history window and the "History…" entry point to it.
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -1419,6 +1468,23 @@ _initializer_
 ```swift
 init?(rawValue: String)
 ```
+
+Creates a new instance with the specified raw value.
+
+If there is no value of the type that corresponds with the specified raw
+value, this initializer returns `nil`. For example:
+
+    enum PaperSize: String {
+        case A4, A5, Letter, Legal
+    }
+
+    print(PaperSize(rawValue: "Legal"))
+    // Prints "Optional(PaperSize.Legal)"
+
+    print(PaperSize(rawValue: "Tabloid"))
+    // Prints "nil"
+
+- Parameter rawValue: The raw value to use for the new instance.
 
 ### `hash(into:)`
 
@@ -1507,7 +1573,7 @@ persisted to UserDefaults without leaking anything.
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -1530,6 +1596,13 @@ _initializer_
 init(from decoder: any Decoder) throws
 ```
 
+Creates a new instance by decoding from the given decoder.
+
+This initializer throws an error if reading from the decoder fails, or
+if the data read is corrupted or otherwise invalid.
+
+- Parameter decoder: The decoder to read data from.
+
 ### `init(id:ssid:)`
 
 _initializer_
@@ -1545,6 +1618,8 @@ _property_
 ```swift
 let id: UUID
 ```
+
+The stable identity of the entity associated with this instance.
 
 ### `isConfigured`
 
@@ -1606,7 +1681,7 @@ case unexpectedStatus(OSStatus)
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -1629,6 +1704,8 @@ _property_
 var errorDescription: String? { get }
 ```
 
+A localized message describing what error occurred.
+
 ### `failureReason`
 
 _property_
@@ -1637,6 +1714,8 @@ _property_
 var failureReason: String? { get }
 ```
 
+A localized message describing the reason for the failure.
+
 ### `helpAnchor`
 
 _property_
@@ -1644,6 +1723,8 @@ _property_
 ```swift
 var helpAnchor: String? { get }
 ```
+
+A localized message providing "help" text if the user requests help.
 
 ### `localizedDescription`
 
@@ -1662,6 +1743,8 @@ _property_
 ```swift
 var recoverySuggestion: String? { get }
 ```
+
+A localized message describing how one might recover from the failure.
 
 
 ## `KeychainHelper`
@@ -1826,6 +1909,8 @@ _method_
 func setPassword(_ password: String, for account: String) throws
 ```
 
+Storing an empty string removes the entry.
+
 
 ## `LatencySummary`
 
@@ -1844,7 +1929,7 @@ Latency distribution over a window, in milliseconds.
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -2015,7 +2100,7 @@ enum Level
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -2035,7 +2120,7 @@ for any type that conforms to `Equatable`.
 _initializer_
 
 ```swift
-init(id: UUID = UUID(), timestamp: Date = Date(), level: Level, message: String)
+init(id: UUID = UUID(), timestamp: Date = Date(), level: LogEvent.Level, message: String)
 ```
 
 ### `formattedTime`
@@ -2057,12 +2142,14 @@ _property_
 let id: UUID
 ```
 
+The stable identity of the entity associated with this instance.
+
 ### `level`
 
 _property_
 
 ```swift
-let level: Level
+let level: LogEvent.Level
 ```
 
 ### `message`
@@ -2107,7 +2194,7 @@ enum Outcome
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -2130,12 +2217,19 @@ _initializer_
 init(from decoder: any Decoder) throws
 ```
 
+Creates a new instance by decoding from the given decoder.
+
+This initializer throws an error if reading from the decoder fails, or
+if the data read is corrupted or otherwise invalid.
+
+- Parameter decoder: The decoder to read data from.
+
 ### `init(ssid:outcome:timestamp:latencyMilliseconds:)`
 
 _initializer_
 
 ```swift
-init(ssid: String, outcome: Outcome, timestamp: Date = Date(), latencyMilliseconds: Int? = nil)
+init(ssid: String, outcome: NetworkAttempt.Outcome, timestamp: Date = Date(), latencyMilliseconds: Int? = nil)
 ```
 
 ### `latencyMilliseconds`
@@ -2151,7 +2245,7 @@ let latencyMilliseconds: Int?
 _property_
 
 ```swift
-let outcome: Outcome
+let outcome: NetworkAttempt.Outcome
 ```
 
 ### `ssid`
@@ -2204,7 +2298,7 @@ Aggregate counters for one network over a window.
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -2312,7 +2406,7 @@ from ``AnalyticsStore/uptimeFraction(since:)``.
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -2406,7 +2500,7 @@ A TCP endpoint used as a reachability target.
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -2533,6 +2627,9 @@ _method_
 func start(onChange: @escaping @Sendable (Bool) -> Void)
 ```
 
+Starts delivering changes. `isSatisfied` is `true` when a usable route
+exists. Called on an arbitrary queue.
+
 ### `stop()`
 
 _method_
@@ -2570,7 +2667,7 @@ through and rewrites HTTP, so a successful handshake is followed by a
 _initializer_
 
 ```swift
-init(endpoints: [ProbeEndpoint] = ProbeEndpoint.defaults, portalDetector: CaptivePortalDetector? = AppleCaptivePortalDetector(), connector: Connector? = nil, fallback: FallbackCheck? = nil)
+init(endpoints: [ProbeEndpoint] = ProbeEndpoint.defaults, portalDetector: (any CaptivePortalDetector)? = AppleCaptivePortalDetector(), connector: TCPConnectivityProbe.Connector? = nil, fallback: TCPConnectivityProbe.FallbackCheck? = nil)
 ```
 
 ### `check(timeout:)`
@@ -2580,6 +2677,8 @@ _method_
 ```swift
 func check(timeout: TimeInterval = Defaults.probeTimeout) async -> ConnectivityResult
 ```
+
+Measures reachability, latency and captive-portal interception.
 
 ### `Connector`
 
@@ -2639,7 +2738,7 @@ A wrapper for the system UNUserNotificationCenter.
 _initializer_
 
 ```swift
-init(center: UNUserNotificationCenter = .current())
+init(center: UNUserNotificationCenter? = nil)
 ```
 
 ### `add(_:)`
@@ -2676,7 +2775,7 @@ final class UserNotificationPresenter
 _initializer_
 
 ```swift
-init(center: UserNotificationCenterProtocol = UserNotificationCenterWrapper(), isAvailable: @escaping @Sendable () -> Bool = { Bundle.main.bundleIdentifier != nil })
+init(center: any UserNotificationCenterProtocol = UserNotificationCenterWrapper(), isAvailable: @escaping @Sendable () -> Bool = { Bundle.main.bundleIdentifier != nil })
 ```
 
 ### `present(title:body:)`
@@ -2769,7 +2868,7 @@ case scanFailed(String)
 _func.op_
 
 ```swift
-static func != (lhs: Self, rhs: Self) -> Bool
+static func != (lhs: borrowing Self, rhs: borrowing Self) -> Bool
 ```
 
 Returns a Boolean value indicating whether two values are not equal.
@@ -2792,6 +2891,8 @@ _property_
 var errorDescription: String? { get }
 ```
 
+A localized message describing what error occurred.
+
 ### `failureReason`
 
 _property_
@@ -2800,6 +2901,8 @@ _property_
 var failureReason: String? { get }
 ```
 
+A localized message describing the reason for the failure.
+
 ### `helpAnchor`
 
 _property_
@@ -2807,6 +2910,8 @@ _property_
 ```swift
 var helpAnchor: String? { get }
 ```
+
+A localized message providing "help" text if the user requests help.
 
 ### `localizedDescription`
 
@@ -2825,6 +2930,8 @@ _property_
 ```swift
 var recoverySuggestion: String? { get }
 ```
+
+A localized message describing how one might recover from the failure.
 
 
 ## Freestanding symbols
@@ -2909,7 +3016,7 @@ func present(title: String, body: String) async
 _method_
 
 ```swift
-func record(attempt: NetworkAttempt)
+@MainActor func record(attempt: NetworkAttempt)
 ```
 
 ### `record(sample:)`
@@ -2917,7 +3024,23 @@ func record(attempt: NetworkAttempt)
 _method_
 
 ```swift
-func record(sample: AnalyticSample)
+@MainActor func record(sample: AnalyticSample)
+```
+
+### `recordGap(at:)`
+
+_method_
+
+```swift
+@MainActor func recordGap(at timestamp: Date)
+```
+
+### `recordGap(at:)`
+
+_method_
+
+```swift
+@MainActor func recordGap(at timestamp: Date)
 ```
 
 ### `requestAuthorization()`
@@ -3002,6 +3125,6 @@ _property_
 _property_
 
 ```swift
-@MainActor var delegate: CLLocationManagerDelegate? { get set }
+@MainActor var delegate: (any CLLocationManagerDelegate)? { get set }
 ```
 

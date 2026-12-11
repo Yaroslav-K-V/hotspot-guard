@@ -5,16 +5,12 @@ import Foundation
 /// Pure functions over already-loaded samples and outages — the file dialog
 /// in the UI stays a thin shell.
 public enum AnalyticsExport {
-    private static let isoFormatter: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter
-    }()
-
     /// One row per sample: timestamp, status, latency, network.
     ///
     /// Loads straight into a spreadsheet.
     public static func csv(samples: [AnalyticSample]) -> String {
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.formatOptions = [.withInternetDateTime]
         var lines = ["timestamp,status,latency_ms,ssid"]
         for sample in samples.sorted(by: { $0.timestamp < $1.timestamp }) {
             lines.append(

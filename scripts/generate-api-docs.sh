@@ -15,18 +15,16 @@ cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODULE="HotspotGuardCore"
 TARGET="docs/api/$MODULE.md"
 
-# A dedicated scratch path, like coverage.sh: building in the main .build
-# would let incremental builds skip re-emitting the symbol graph, and the
-# renderer would find no input. A clean build here is what makes --check
-# trustworthy.
-SCRATCH=".build-api-docs"
-GRAPH="$SCRATCH/symbolgraph/$MODULE.symbols.json"
-
-rm -rf "$SCRATCH"
-swift build --scratch-path "$SCRATCH" --target "$MODULE" \
-    -Xswiftc -emit-symbol-graph \
-    -Xswiftc -emit-symbol-graph-dir \
-    -Xswiftc "$SCRATCH/symbolgraph"
+# Extract explicitly from the compiled module. Some CLT/SwiftPM versions use
+# the Xcode build system and ignore the driver's -emit-symbol-graph flags.
+SCRATCH="$(mktemp -d /tmp/hotspotguard-api.XXXXXX)"
+trap 'rm -rf "$SCRATCH"' EXIT
+GRAPH="$SCRATCH/$MODULE.symbols.json"
+swift build --target "$MODULE"
+BIN_PATH="$(swift build --show-bin-path)"
+swift symbolgraph-extract -module-name "$MODULE" -I "$BIN_PATH" \
+    -target "$(uname -m)-apple-macosx14.0" -sdk "$(xcrun --show-sdk-path)" \
+    -output-dir "$SCRATCH" -minimum-access-level public
 
 if [[ ! -f "$GRAPH" ]]; then
     echo "No symbol graph emitted at $GRAPH" >&2

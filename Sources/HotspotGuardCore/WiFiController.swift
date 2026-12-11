@@ -83,6 +83,15 @@ public final class CoreWLANController: WiFiController, @unchecked Sendable {
     // conformance sound.
     private let queue = DispatchQueue(label: "com.yaroslavkv.hotspotguard.corewlan", qos: .utility)
 
+    private final class CancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.withLock { cancelled = true } }
+        func check() throws {
+            if lock.withLock({ cancelled }) { throw CancellationError() }
+        }
+    }
+
     private actor ScanDebouncer {
         private var isScanning = false
         private var lastScanTime: Date = Date.distantPast
@@ -154,18 +163,30 @@ public final class CoreWLANController: WiFiController, @unchecked Sendable {
     }
 
     public func associate(ssid: String, password: String) async throws {
+        let cancellation = CancellationFlag()
+        try await withTaskCancellationHandler {
+            try await associate(ssid: ssid, password: password, cancellation: cancellation)
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    private func associate(ssid: String, password: String, cancellation: CancellationFlag) async throws {
+        try cancellation.check()
         do {
             try await debouncer.debounce()
         } catch {
-            throw WiFiError.associationFailed("Scan debounced")
+            throw error
         }
         defer {
             Task { await debouncer.markScanComplete() }
         }
+        try cancellation.check()
 
         let slept = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
             queue.async {
                 do {
+                    try cancellation.check()
                     continuation.resume(returning: try Self.ensurePoweredOn())
                 } catch {
                     continuation.resume(throwing: error)
@@ -176,11 +197,12 @@ public final class CoreWLANController: WiFiController, @unchecked Sendable {
         if slept {
             try await Task.sleep(nanoseconds: 1_000_000_000)
         }
+        try cancellation.check()
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
                 do {
-                    try Self.performScanAndAssociation(ssid: ssid, password: password)
+                    try Self.performScanAndAssociation(ssid: ssid, password: password, cancellation: cancellation)
                     continuation.resume()
                 } catch {
                     continuation.resume(throwing: error)
@@ -236,7 +258,10 @@ public final class CoreWLANController: WiFiController, @unchecked Sendable {
     /// Runs on `queue`.
     ///
     /// Synchronous and blocking by design.
-    private static func performScanAndAssociation(ssid: String, password: String) throws {
+    private static func performScanAndAssociation(
+        ssid: String, password: String, cancellation: CancellationFlag
+    ) throws {
+        try cancellation.check()
         guard let interface = CWWiFiClient.shared().interface() else {
             throw WiFiError.noInterface
         }
@@ -252,6 +277,7 @@ public final class CoreWLANController: WiFiController, @unchecked Sendable {
         } catch {
             throw WiFiError.scanFailed(error.localizedDescription)
         }
+        try cancellation.check()
 
         let visibleNames = networks.compactMap(\.ssid).sorted()
 

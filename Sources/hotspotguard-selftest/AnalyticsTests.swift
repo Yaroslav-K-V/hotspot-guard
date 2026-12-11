@@ -45,8 +45,79 @@ func runAnalyticsTests() async throws {
     try await analyticsOutageSuite()
     try await analyticsLatencySuite()
     try await analyticsPersistenceSuite()
+    try await analyticsJournalSuite()
     try await analyticsExportSuite()
     try await analyticsWiringSuite()
+}
+
+@MainActor
+private func analyticsJournalSuite() async throws {
+    TestRunner.suite("AnalyticsStore — journal")
+    let manager = FileManager.default
+    do {
+        let (store, directory) = isolatedStore()
+        let now = Date()
+        store.record(sample: sample(.online, ssid: "private", at: now))
+        store.recordGap(at: now.addingTimeInterval(1))
+        store.record(sample: sample(.offline, at: now.addingTimeInterval(2)))
+        let journal = directory.appendingPathComponent("analytics.journal")
+        let permissions = try manager.attributesOfItem(atPath: journal.path)[.posixPermissions] as? Int
+        TestRunner.expectEqual(permissions, 0o600, "journal is user-only")
+        let loaded = AnalyticsStore(directory: directory)
+        TestRunner.expectEqual(loaded.samples, store.samples, "journal replays samples")
+        TestRunner.expectEqual(
+            loaded.uptimeFraction(since: now, now: now.addingTimeInterval(3)),
+            store.uptimeFraction(since: now, now: now.addingTimeInterval(3)), "journal replays gaps")
+        try manager.removeItem(at: directory)
+    }
+    do {
+        let (store, directory) = isolatedStore()
+        store.record(sample: sample(.online, at: Date()))
+        store.record(sample: sample(.offline, at: Date()))
+        let journal = directory.appendingPathComponent("analytics.journal")
+        let handle = try FileHandle(forWritingTo: journal)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("{\"sequence\":".utf8))
+        try handle.close()
+        let damaged = try Data(contentsOf: journal)
+        let loaded = AnalyticsStore(directory: directory)
+        TestRunner.expect(loaded.persistenceError != nil, "interrupted journal write is surfaced")
+        loaded.record(sample: sample(.online, ssid: "secret", at: Date()))
+        TestRunner.expectEqual(try Data(contentsOf: journal), damaged, "interrupted journal is preserved")
+        TestRunner.expect(!(loaded.persistenceError ?? "").contains("secret"), "journal errors hide SSIDs")
+        try manager.removeItem(at: directory)
+    }
+    do {
+        let (store, directory) = isolatedStore()
+        store.record(sample: sample(.online, at: Date()))
+        let snapshot = directory.appendingPathComponent("analytics.json")
+        guard var object = try JSONSerialization.jsonObject(with: Data(contentsOf: snapshot)) as? [String: Any] else {
+            throw CocoaError(.coderReadCorrupt)
+        }
+        object.removeValue(forKey: "sequence")
+        object.removeValue(forKey: "gaps")
+        try JSONSerialization.data(withJSONObject: object).write(to: snapshot)
+        let legacy = AnalyticsStore(directory: directory)
+        legacy.record(sample: sample(.offline, at: Date()))
+        let loaded = AnalyticsStore(directory: directory)
+        TestRunner.expectEqual(loaded.samples.count, 2, "legacy snapshot migrates with journal")
+        TestRunner.expect(loaded.persistenceError == nil, "legacy migration succeeds")
+        try manager.removeItem(at: directory)
+    }
+    do {
+        let (store, directory) = isolatedStore()
+        let started = Date()
+        let now = Date()
+        for index in 0...10_001 {
+            store.record(sample: sample(.online, latency: index, at: now))
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        let loaded = AnalyticsStore(directory: directory)
+        TestRunner.expectEqual(loaded.samples, store.samples, "compaction and subsequent journal replay retain history")
+        TestRunner.expect(loaded.persistenceError == nil, "compacted history loads without error")
+        print("  Journal: 10,002 records in \(String(format: "%.2f", elapsed))s")
+        try manager.removeItem(at: directory)
+    }
 }
 
 @MainActor
@@ -63,7 +134,7 @@ private func analyticsUptimeSuite() async throws {
             base: base)
 
         TestRunner.expectEqual(
-            store.uptimeFraction(since: base.addingTimeInterval(-60)), 1.0,
+            store.uptimeFraction(since: base.addingTimeInterval(-60), now: base.addingTimeInterval(20)), 1.0,
             "all-online window reports full uptime")
     }
 
@@ -79,8 +150,8 @@ private func analyticsUptimeSuite() async throws {
             base: base)
 
         TestRunner.expectEqual(
-            store.uptimeFraction(since: base.addingTimeInterval(-60)), 0.5,
-            "half the samples online means half uptime")
+            store.uptimeFraction(since: base.addingTimeInterval(-60), now: base.addingTimeInterval(40)), 0.5,
+            "equal online and offline durations mean half uptime")
     }
 
     do {
@@ -109,8 +180,38 @@ private func analyticsUptimeSuite() async throws {
             base: base)
 
         TestRunner.expectEqual(
-            store.uptimeFraction(since: base.addingTimeInterval(-60)), 1.0,
+            store.uptimeFraction(since: base.addingTimeInterval(-60), now: base.addingTimeInterval(10)), 1.0,
             "samples outside the window do not count")
+    }
+
+    do {
+        let base = Date()
+        let (store, directory) = isolatedStore()
+        store.record(sample: sample(.online, at: base))
+        store.record(sample: sample(.offline, at: base.addingTimeInterval(90)))
+        store.recordGap(at: base.addingTimeInterval(100))
+        store.record(sample: sample(.captivePortal, at: base.addingTimeInterval(1000)))
+        store.record(sample: sample(.online, at: base.addingTimeInterval(1010)))
+        let reloaded = AnalyticsStore(directory: directory)
+        TestRunner.expectEqual(
+            reloaded.uptimeFraction(since: base, now: base.addingTimeInterval(1020)), 10.0 / 11.0,
+            "weights durations and excludes recorded gaps and portal time")
+        TestRunner.expectEqual(
+            reloaded.uptimeFraction(since: base.addingTimeInterval(50), now: base.addingTimeInterval(100)), 0.8,
+            "clips the first sample at the window boundary")
+        TestRunner.expectEqual(
+            reloaded.uptimeFraction(since: base.addingTimeInterval(101), now: base.addingTimeInterval(999)), nil,
+            "sleep time is unknown")
+    }
+
+    do {
+        let base = Date()
+        let (store, _) = isolatedStore()
+        store.record(sample: sample(.offline, at: base))
+        store.record(sample: sample(.online, at: base.addingTimeInterval(600)))
+        TestRunner.expectEqual(
+            store.uptimeFraction(since: base, now: base.addingTimeInterval(900)), 0.5,
+            "long unmarked gaps expire after the maximum sample age")
     }
 }
 
@@ -129,7 +230,7 @@ private func analyticsOutageSuite() async throws {
             ],
             base: base)
 
-        let outages = store.outages(since: base.addingTimeInterval(-60))
+        let outages = store.outages(since: base.addingTimeInterval(-60), now: base.addingTimeInterval(40))
         TestRunner.expectEqual(outages.count, 1, "one offline run is one outage")
         TestRunner.expectEqual(
             outages.first?.start, base.addingTimeInterval(10), "outage starts at the first offline sample")
@@ -150,7 +251,7 @@ private func analyticsOutageSuite() async throws {
             ],
             base: base)
 
-        let outages = store.outages(since: base.addingTimeInterval(-60))
+        let outages = store.outages(since: base.addingTimeInterval(-60), now: base.addingTimeInterval(40))
         TestRunner.expectEqual(outages.count, 1, "a run reaching the newest sample is an outage")
         TestRunner.expect(outages.first?.end == nil, "an ongoing outage has no end")
         TestRunner.expect(
@@ -169,10 +270,10 @@ private func analyticsOutageSuite() async throws {
             ],
             base: base)
 
-        let outages = store.outages(since: base.addingTimeInterval(-60))
+        let outages = store.outages(since: base.addingTimeInterval(-60), now: base.addingTimeInterval(40))
         TestRunner.expectEqual(outages.count, 2, "a portal interrupts an outage instead of extending it")
         TestRunner.expectEqual(
-            store.uptimeFraction(since: base.addingTimeInterval(-60)), 1.0 / 3.0,
+            store.uptimeFraction(since: base.addingTimeInterval(-60), now: base.addingTimeInterval(40)), 1.0 / 3.0,
             "a portal is excluded from uptime either way")
         TestRunner.expectEqual(
             outages.first?.start, base, "the first run starts at its offline sample")
@@ -183,6 +284,18 @@ private func analyticsOutageSuite() async throws {
             outages.last?.start, base.addingTimeInterval(20), "a new run starts after the portal")
         TestRunner.expectEqual(
             outages.last?.end, base.addingTimeInterval(30), "the second run ends at the online sample")
+    }
+
+    do {
+        let base = Date()
+        let (store, _) = isolatedStore()
+        store.record(sample: sample(.offline, at: base))
+        store.recordGap(at: base.addingTimeInterval(10))
+        store.record(sample: sample(.offline, at: base.addingTimeInterval(1000)))
+        let outages = store.outages(since: base, now: base.addingTimeInterval(1010))
+        TestRunner.expectEqual(outages.count, 2, "sleep separates offline runs")
+        TestRunner.expectEqual(outages.first?.end, base.addingTimeInterval(10), "sleep ends observed downtime")
+        TestRunner.expectEqual(outages.last?.end, nil, "the current observed outage remains open")
     }
 }
 
@@ -302,6 +415,14 @@ private func analyticsPersistenceSuite() async throws {
         TestRunner.expect(
             store.samples.isEmpty && store.attempts.isEmpty,
             "a corrupt snapshot loads as empty, not as a crash")
+        TestRunner.expect(store.persistenceError != nil, "corruption is surfaced")
+        store.record(sample: sample(.online, ssid: "private", at: Date()))
+        let contents = try String(contentsOf: directory.appendingPathComponent("analytics.json"), encoding: .utf8)
+        TestRunner.expectEqual(contents, "not json", "recording preserves the corrupt snapshot")
+        TestRunner.expect(
+            !(store.persistenceError ?? "").contains("private"), "the error does not reveal the SSID")
+        store.reset()
+        TestRunner.expect(store.persistenceError == nil, "explicit reset clears the error")
     }
 
     do {
@@ -319,6 +440,18 @@ private func analyticsPersistenceSuite() async throws {
                 atPath: directory.path))?[.posixPermissions] as? Int
         TestRunner.expectEqual(filePermissions, 0o600, "the snapshot is user-only")
         TestRunner.expectEqual(directoryPermissions, 0o700, "the directory is user-only")
+    }
+
+    do {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: parent)
+        let store = AnalyticsStore(directory: parent)
+        store.record(sample: sample(.online, ssid: "secret-network", at: Date()))
+        TestRunner.expect(store.persistenceError != nil, "write failures are visible")
+        TestRunner.expectEqual(store.samples.count, 1, "failed writes retain the in-memory sample")
+        TestRunner.expect(
+            !(store.persistenceError ?? "").contains("secret-network"), "write errors do not reveal SSIDs")
+        try FileManager.default.removeItem(at: parent)
     }
 
     do {

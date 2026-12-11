@@ -350,21 +350,21 @@ final class FakeUserNotificationCenter: UserNotificationCenterProtocol, @uncheck
     }
 
     func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        requestAuthorizationCallCount += 1
-        if let error = authorizationError {
-            throw error
+        try lock.withLock {
+            requestAuthorizationCallCount += 1
+            if let error = authorizationError {
+                throw error
+            }
+            return true
         }
-        return true
     }
 
     func add(_ request: UNNotificationRequest) async throws {
-        lock.lock()
-        defer { lock.unlock() }
-        addCallCount += 1
-        if let error = addError {
-            throw error
+        try lock.withLock {
+            addCallCount += 1
+            if let error = addError {
+                throw error
+            }
         }
     }
 }

@@ -1,6 +1,31 @@
 import Foundation
 import HotspotGuardCore
 
+private actor ProbeCancellationGate {
+    private var startWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+    private var started = false
+    private(set) var fallbackCalls = 0
+
+    func connect() async -> ConnectivityResult {
+        started = true
+        startWaiter?.resume()
+        await withCheckedContinuation { releaseWaiter = $0 }
+        return .offline
+    }
+
+    func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { startWaiter = $0 }
+    }
+
+    func release() { releaseWaiter?.resume() }
+    func fallback() -> ConnectivityResult {
+        fallbackCalls += 1
+        return .offline
+    }
+}
+
 @MainActor
 func runConnectivityProbeTests() async throws {
     // MARK: - Connectivity probe
@@ -71,5 +96,22 @@ func runConnectivityProbeTests() async throws {
         // The default construction path (real detector, real connector) must
         // at least build without performing any I/O.
         let _ = TCPConnectivityProbe()
+    }
+
+    do {
+        let gate = ProbeCancellationGate()
+        let probe = TCPConnectivityProbe(
+            endpoints: [ProbeEndpoint(host: "test.invalid", port: 443)],
+            portalDetector: nil,
+            connector: { _, _ in await gate.connect() },
+            fallback: { _ in await gate.fallback() }
+        )
+        let task = Task { await probe.check(timeout: 1) }
+        await gate.waitUntilStarted()
+        task.cancel()
+        await gate.release()
+        _ = await task.value
+        let calls = await gate.fallbackCalls
+        TestRunner.expectEqual(calls, 0, "cancellation does not launch the HTTP fallback")
     }
 }
